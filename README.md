@@ -190,8 +190,17 @@ Three controls, two of which fail the run. `day.json` carries the whole report a
 | | control | |
 |---|---|---|
 | 1 | rows held == the index's own `@odata.count` | **hard** |
-| 2 | every TED notice for the day whose lead buyer is Finnish found in Hilma, by `tedPublicationId` or a corrigendum's `previousTedPublicationId` | **hard** |
+| 2 | every TED notice for the day whose lead buyer is Finnish found in Hilma, by `tedPublicationId` or a corrigendum's `previousTedPublicationId` — except a notice an EU institution bought | **hard** |
 | 3 | the portal's live-procurement counter within 5% of ours | warn |
+
+**An EU institution's notice is never Hilma's.** The European Chemicals Agency sits in Helsinki and
+the Commission has a representation there, so their notices reach TED with a Finnish lead buyer, but
+they send to TED themselves. When a notice is missing from Hilma, `eu_institutions` asks TED about the
+missing ones once more and sets apart a notice whose legal basis is the EU Financial Regulation
+(`32024R2509`, `32018R1046`, `32012R0966`) or whose lead buyer is named by a code of letters only
+(`ECHA`, `COM`) instead of a business id. `day.json` lists them under `eu_institution`; they do not
+count in `asked` or `matched` and never make the day short. The buyer type `eu-ins-bod-ag` is not
+used: a Finnish buyer can carry it too. A night with nothing missing sends no extra request.
 
 **Never compare daily totals with TED.** Hilma leads TED across weekends — 2026-08-30, a Sunday,
 carried 72 Hilma notices of which 65 were EU, and TED published them on the Monday. The equality

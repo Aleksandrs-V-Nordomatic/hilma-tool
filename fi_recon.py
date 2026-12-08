@@ -5,7 +5,8 @@ the two look identical from every side. Finland is unusually generous here: the 
 own total, and the EU half of every day is independently published by somebody else.
 
     1  HARD   rows held == the index's own `@odata.count` for the window
-    2  HARD   every TED notice for the day is found in Hilma by its TED publication id
+    2  HARD   every TED notice for the day is found in Hilma by its TED publication id, except
+              those led from abroad or bought by an EU institution, which Hilma never carries
     3  WARN   the portal's own live-procurement counter is within a few percent of ours
 
 WHY THE THIRD ONLY WARNS. A hard assertion has to be worth stopping a night for. This one
@@ -35,6 +36,7 @@ tier, which never reaches TED at all, so `hilma >= ted` always.
 """
 import argparse
 import json
+import re
 import sys
 import urllib.request
 
@@ -94,6 +96,52 @@ def ted_notices(date, timeout=60):
             break
         page += 1
     return total, numbers, led_abroad
+
+
+# The EU Financial Regulation, by CELEX number: the 2024 recast, the 2018 one and the 2012 one.
+# An EU institution buys under it; a Finnish buyer buys under the directives.
+FINANCIAL_REGULATION = ("32024R2509", "32018R1046", "32012R0966")
+
+
+def eu_institutions(numbers, timeout=60):
+    """Which of these TED notices an EU institution bought. Hilma carries none of them.
+
+    The European Chemicals Agency sits in Helsinki and the Commission has a representation there,
+    so their notices carry `buyer-country=FIN` with a Finnish LEAD buyer, and `ted_notices` cannot
+    set them apart. They send to TED themselves, not through Hilma. From 2026-11-17 to 2026-12-07
+    such a notice was the only thing missing on each of the five nights that failed this control.
+
+    Two signs, either one enough, measured on 1 893 Finnish TED notices from 2026-11-01 to
+    2026-12-07. The legal basis is the EU Financial Regulation: an institution buys under it, a
+    Finnish buyer under the directives. Or the lead buyer is named by a code of letters (`ECHA`,
+    `COM`) where a Finnish buyer carries a business id with digits. The second sign catches
+    822849-2026, an ECHA contract modification filed under the directive with no buyer type. The
+    buyer type `eu-ins-bod-ag` is NOT a sign: 839991-2026 carries it next to a Finnish business
+    id, and Hilma holds that notice.
+
+    Asked only about the notices already missing, so a night with no gap sends no extra request.
+    """
+    found = set()
+    numbers = [str(n) for n in numbers]
+    for start in range(0, len(numbers), TED_PAGE):
+        batch = numbers[start:start + TED_PAGE]
+        payload = json.dumps({
+            "query": "publication-number IN (%s)" % " ".join(batch),
+            "limit": TED_PAGE, "page": 1,
+            "fields": ["publication-number", "legal-basis", "organisation-identifier-buyer"],
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            TED_SEARCH, data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": fi_page.UA})
+        body, _ = net.open_url(request, timeout=timeout, log=fi_page.log,
+                               parse=lambda raw: json.loads(raw.decode("utf-8")))
+        for r in body.get("notices") or []:
+            bases = r.get("legal-basis") or []
+            buyers = r.get("organisation-identifier-buyer") or []
+            lead = str(buyers[0]).strip() if buyers else ""
+            if any(b in FINANCIAL_REGULATION for b in bases) or re.fullmatch(r"[A-Z]{2,12}", lead):
+                found.add(str(r.get("publication-number")))
+    return found & set(numbers)
 
 
 def in_hilma(numbers, date):
@@ -183,9 +231,12 @@ def run(date, date_to=None, records=None, count=None, ted=True):
         numbers = [n for n in collected if n not in set(led_abroad)]
         found = in_hilma(numbers, date_to)
         missing = sorted(set(numbers) - found)
+        eu = sorted(eu_institutions(missing)) if missing else []
+        missing = [n for n in missing if n not in eu]
+        asked = len(numbers) - len(eu)
         ted_report.update({"day": date_to, "ted_total": total, "collected": len(collected),
-                           "led_abroad": led_abroad, "asked": len(numbers),
-                           "matched": len(numbers) - len(missing), "missing": missing,
+                           "led_abroad": led_abroad, "eu_institution": eu, "asked": asked,
+                           "matched": asked - len(missing), "missing": missing,
                            "ok": not missing})
 
     # THE COMPARISON IS BETWEEN TWO STOCKS, NOT A STOCK AND A DAY. `openProcurements` is every
@@ -228,9 +279,13 @@ def line(report):
     if ted.get("skipped"):
         parts.append("TED skipped")
     else:
-        abroad = len(ted.get("led_abroad") or [])
+        apart = []
+        if ted.get("led_abroad"):
+            apart.append("+%d led abroad" % len(ted["led_abroad"]))
+        if ted.get("eu_institution"):
+            apart.append("+%d EU institution" % len(ted["eu_institution"]))
         parts.append("TED %s/%s%s %s" % (ted.get("matched"), ted.get("asked", ted.get("collected")),
-                                         " (+%d led abroad)" % abroad if abroad else "",
+                                         " (%s)" % ", ".join(apart) if apart else "",
                                          "OK" if ted["ok"] else "MISSING %d" % len(ted["missing"])))
     if open_.get("ours") is not None:
         parts.append("open %s vs %s (%+.1f%%) %s"
