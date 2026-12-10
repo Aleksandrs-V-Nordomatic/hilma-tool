@@ -40,6 +40,31 @@ def served(data):
     return get
 
 
+def page(size, title=False):
+    """An HTML page of exactly `size` bytes, carrying the portal's own title or not."""
+    head = b"<!DOCTYPE html><html><head>" + (fi_cloudia.PORTAL_TITLE if title else b"") \
+        + b"</head><body>"
+    tail = b"</body></html>"
+    assert size >= len(head) + len(tail), size
+    data = head + b" " * (size - len(head) - len(tail)) + tail
+    assert len(data) == size
+    return data
+
+
+# The portal's own page, short enough that only its title can say what it is.
+PORTAL_PAGE = page(400, title=True)
+# The answer a consultation past its deadline gave a signed-in supplier, measured at 243 bytes.
+BARE = page(243)
+
+
+def signed_out_reason(size):
+    return "the portal served its own page rather than the archive (%d bytes)" % size
+
+
+def declined_reason(size):
+    return "the portal declined this tender's archive with a bare page (%d bytes)" % size
+
+
 class Reset(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="fi-cloudia-")
@@ -95,8 +120,12 @@ class WhichTenders(unittest.TestCase):
 
 class WhatArrived(unittest.TestCase):
     def test_a_page_under_a_200_is_a_signed_out_session(self):
+        # The portal's own page, which is what a signed-out session ends on. A tiny page
+        # without the portal's title no longer means signed out (see BarePages).
         data, reason, signed_out = fi_cloudia.download(
-            "1", "c", "a", get=served(b"<!DOCTYPE html><html>front page</html>"))
+            "1", "c", "a",
+            get=served(b"<!DOCTYPE html><html><head>" + fi_cloudia.PORTAL_TITLE
+                       + b"</head><body>front page</body></html>"))
         self.assertIsNone(data)
         self.assertTrue(signed_out)
         self.assertIn("page", reason)
@@ -113,6 +142,54 @@ class WhatArrived(unittest.TestCase):
         url, headers = served.calls[0]
         self.assertTrue(url.endswith("/Zip/TarjousPyynnonLiitteet/77"))
         self.assertEqual(headers["Cookie"], "k=v")
+
+
+class BarePages(unittest.TestCase):
+    """Only the portal's own page means the session ended; a short bare page is a refusal."""
+
+    def test_the_constants_are_the_measured_ones(self):
+        self.assertEqual(fi_cloudia.PORTAL_TITLE, b"<title>Tarjouspalvelu</title>")
+        self.assertEqual(fi_cloudia.BARE_PAGE, 1024)
+
+    def test_the_portals_own_page_is_a_signed_out_session_and_says_its_size(self):
+        data, reason, signed_out = fi_cloudia.download("1", "c", "a", get=served(PORTAL_PAGE))
+        self.assertIsNone(data)
+        self.assertTrue(signed_out)
+        self.assertEqual(reason, signed_out_reason(len(PORTAL_PAGE)))
+
+    def test_the_measured_signed_out_page_is_signed_out(self):
+        big = page(7577, title=True)
+        data, reason, signed_out = fi_cloudia.download("1", "c", "a", get=served(big))
+        self.assertIsNone(data)
+        self.assertTrue(signed_out)
+        self.assertEqual(reason, signed_out_reason(7577))
+
+    def test_a_page_of_1024_bytes_without_the_title_is_signed_out(self):
+        long = page(fi_cloudia.BARE_PAGE)
+        self.assertNotIn(fi_cloudia.PORTAL_TITLE, long)
+        data, reason, signed_out = fi_cloudia.download("1", "c", "a", get=served(long))
+        self.assertIsNone(data)
+        self.assertTrue(signed_out)
+        self.assertEqual(reason, signed_out_reason(fi_cloudia.BARE_PAGE))
+
+    def test_a_longer_page_without_the_title_is_signed_out(self):
+        long = page(5000)
+        data, reason, signed_out = fi_cloudia.download("1", "c", "a", get=served(long))
+        self.assertTrue(signed_out)
+        self.assertEqual(reason, signed_out_reason(5000))
+
+    def test_a_short_page_without_the_title_is_the_portal_declining_this_tender(self):
+        data, reason, signed_out = fi_cloudia.download("1", "c", "a", get=served(BARE))
+        self.assertIsNone(data)
+        self.assertFalse(signed_out)
+        self.assertEqual(reason, declined_reason(243))
+
+    def test_one_byte_under_the_limit_is_still_a_bare_page(self):
+        short = page(fi_cloudia.BARE_PAGE - 1)
+        data, reason, signed_out = fi_cloudia.download("1", "c", "a", get=served(short))
+        self.assertIsNone(data)
+        self.assertFalse(signed_out)
+        self.assertEqual(reason, declined_reason(fi_cloudia.BARE_PAGE - 1))
 
 
 class Members(Reset):
@@ -166,7 +243,10 @@ class Outcome(Reset):
     def test_one_sign_in_serves_the_run_and_an_ended_session_gets_one_more(self):
         self.account()
         good = archive([("a.pdf", b"%PDF-1")])
-        answers = [good, b"<html>signed out</html>", good]
+        # The "signed out" answer is the portal's own page: it carries the portal's title.
+        signed_out = (b"<html><head>" + fi_cloudia.PORTAL_TITLE
+                      + b"</head><body>signed out</body></html>")
+        answers = [good, signed_out, good]
 
         def get(url, headers=None, timeout=None):
             return answers.pop(0), {}
@@ -197,6 +277,150 @@ class Outcome(Reset):
         self.assertIn("1 read", line)
         self.assertNotIn("example.invalid", line)
         self.assertNotIn("123456", line)
+
+
+class Queue(object):
+    """A fake `get` serving answers in order and remembering the cookie each request carried."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.cookies = []
+
+    def __call__(self, url, headers=None, timeout=None):
+        self.cookies.append((headers or {}).get("Cookie"))
+        return (self.answers.pop(0) if self.answers else b""), {}
+
+
+class ABarePageIsNotASignOut(Reset):
+    """A tender the portal declines costs one request and no sign-in."""
+
+    row = Outcome.row
+
+    def setUp(self):
+        super().setUp()
+        fi_cloudia._SESSION["again_failed"] = None
+        self.addCleanup(fi_cloudia._SESSION.update, {"again_failed": None})
+
+    def test_a_bare_page_is_recorded_as_declined_and_nobody_signs_in_again(self):
+        self.account()
+        get = Queue(BARE, archive([("a.pdf", b"%PDF-1")]))
+        out = fi_cloudia.fetch_into(self.home, self.row, get=get)
+        self.assertEqual(out["status"], "failed")
+        self.assertEqual(out["reason"], declined_reason(243))
+        self.assertEqual(self.sign_ins, 1)
+        self.assertEqual(len(get.cookies), 1)
+
+    def test_the_session_still_serves_the_next_tender_after_a_bare_page(self):
+        self.account()
+        get = Queue(BARE, archive([("a.pdf", b"%PDF-1")]))
+        fi_cloudia.fetch_into(self.home, self.row, get=get)
+        out = fi_cloudia.fetch_into(self.home, self.row, get=get)
+        self.assertEqual(out["status"], "read")
+        self.assertEqual(self.sign_ins, 1)
+        self.assertEqual(get.cookies, ["ASP.NET_SessionId=s1", "ASP.NET_SessionId=s1"])
+
+    def test_the_portals_own_page_gets_one_fresh_sign_in_and_one_more_request(self):
+        self.account()
+        get = Queue(PORTAL_PAGE, archive([("a.pdf", b"%PDF-1")]))
+        out = fi_cloudia.fetch_into(self.home, self.row, get=get)
+        self.assertEqual(out["status"], "read")
+        self.assertEqual(self.sign_ins, 2)
+        self.assertEqual(get.cookies, ["ASP.NET_SessionId=s1", "ASP.NET_SessionId=s2"])
+
+    def test_a_long_page_without_the_title_also_gets_one_fresh_sign_in(self):
+        self.account()
+        get = Queue(page(2000), archive([("a.pdf", b"%PDF-1")]))
+        out = fi_cloudia.fetch_into(self.home, self.row, get=get)
+        self.assertEqual(out["status"], "read")
+        self.assertEqual(self.sign_ins, 2)
+
+    def test_the_portals_page_twice_is_one_more_request_and_no_more(self):
+        self.account()
+        get = Queue(PORTAL_PAGE, PORTAL_PAGE, PORTAL_PAGE)
+        out = fi_cloudia.fetch_into(self.home, self.row, get=get)
+        self.assertEqual(out["status"], "failed")
+        self.assertEqual(out["reason"], signed_out_reason(len(PORTAL_PAGE)))
+        self.assertEqual(self.sign_ins, 2)
+        self.assertEqual(len(get.cookies), 2)
+
+
+class AFreshSignInThatFails(Reset):
+    """The first session goes on; the failure is remembered; no browser is started again."""
+
+    row = Outcome.row
+    REFUSED = "the portal refused the account"
+
+    def setUp(self):
+        super().setUp()
+        fi_cloudia._SESSION["again_failed"] = None
+        self.addCleanup(fi_cloudia._SESSION.update, {"again_failed": None})
+        self._pause = fi_cloudia.RETRY_PAUSE
+        self.addCleanup(setattr, fi_cloudia, "RETRY_PAUSE", self._pause)
+        fi_cloudia.RETRY_PAUSE = 0
+        patcher = mock.patch("time.sleep", side_effect=lambda s: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ["CLOUDIA_USERNAME"] = USER
+        os.environ["CLOUDIA_PASSWORD"] = PASSWORD
+        self.calls = []
+        refused = self.REFUSED
+
+        def sign_in(user, password):
+            self.calls.append(1)
+            if len(self.calls) == 1:
+                return "ASP.NET_SessionId=s1", "TestAgent"
+            raise fi_cloudia.SignInFailed(refused)
+        fi_cloudia.sign_in = sign_in
+
+    def test_the_tender_that_needed_it_fails_with_the_sign_in_message(self):
+        out = fi_cloudia.fetch_into(self.home, self.row, get=Queue(PORTAL_PAGE))
+        self.assertEqual(out["status"], "failed")
+        self.assertIn(self.REFUSED, out["reason"])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_the_first_session_goes_on_serving_the_tenders_it_opens(self):
+        get = Queue(PORTAL_PAGE, archive([("a.pdf", b"%PDF-1")]),
+                    archive([("b.pdf", b"%PDF-2")]))
+        fi_cloudia.fetch_into(self.home, self.row, get=get)
+        for _ in range(2):
+            out = fi_cloudia.fetch_into(self.home, self.row, get=get)
+            self.assertEqual(out["status"], "read")
+        self.assertEqual(get.cookies, ["ASP.NET_SessionId=s1"] * 3)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_a_bare_page_after_it_is_still_only_declined(self):
+        get = Queue(PORTAL_PAGE, BARE)
+        fi_cloudia.fetch_into(self.home, self.row, get=get)
+        out = fi_cloudia.fetch_into(self.home, self.row, get=get)
+        self.assertEqual(out["reason"], declined_reason(243))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_the_next_tender_needing_a_fresh_sign_in_gets_the_remembered_reason(self):
+        get = Queue(PORTAL_PAGE, archive([("a.pdf", b"%PDF-1")]), PORTAL_PAGE, PORTAL_PAGE)
+        fi_cloudia.fetch_into(self.home, self.row, get=get)
+        fi_cloudia.fetch_into(self.home, self.row, get=get)
+        out = fi_cloudia.fetch_into(self.home, self.row, get=get)
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("signing in again failed: ", out["reason"])
+        self.assertIn(self.REFUSED, out["reason"])
+        # No browser is started for it.
+        self.assertEqual(len(self.calls), 2)
+        # And the tender after that is told the same.
+        again = fi_cloudia.fetch_into(self.home, self.row, get=get)
+        self.assertEqual(again["reason"], out["reason"])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_session_remembers_it_and_keeps_the_first_cookie(self):
+        first = fi_cloudia.session()
+        self.assertEqual(first, ("ASP.NET_SessionId=s1", "TestAgent"))
+        with self.assertRaises(fi_cloudia.SignInFailed):
+            fi_cloudia.session(fresh=True)
+        self.assertTrue(fi_cloudia._SESSION["again_failed"])
+        self.assertFalse(fi_cloudia._SESSION.get("failed"))
+        self.assertEqual(fi_cloudia.session(), first)
+        with self.assertRaises(fi_cloudia.SignInFailed):
+            fi_cloudia.session(fresh=True)
+        self.assertEqual(len(self.calls), 2)
 
 
 class IntoAHome(Reset):
