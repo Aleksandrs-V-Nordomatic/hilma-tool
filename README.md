@@ -32,7 +32,7 @@ Hilma's own CDN and download anonymously; the rest are on Cloudia and the other 
 behind a supplier account, and some tenders have no documents at all. Every one of them still
 produces a card, because the metadata is public and the index carries the buyer's own description
 at list level. **This is the first country in the family with a tender it cannot read and must
-still publish**, which is why `documents_available` — `hilma` / `portal` / `external` / `none` —
+still publish**, which is why `documents_available` — `hilma` / `portal` / `manual` / `external` / `none` —
 travels with every tender all the way to the card. A card judged on a description and a card judged on a
 specification are different claims, and nothing downstream can tell them apart otherwise.
 
@@ -124,6 +124,30 @@ the competitions among them become `tenders/tp-<tpId>/` with `ref` `TP-<tpId>` a
 `source: Tarjouspalvelu`. About 64 a week. They are added after the window has been proved
 against Hilma, pass the same gate, and get their documents through the step above. `day
 --tarjouspalvelu` turns this on; `day.json` reports it under `tarjouspalvelu_list`.
+
+## Documents a colleague downloaded by hand
+
+A tender the portal step could not read stays `external`. When the radar cards one, it creates the
+folder `tenders/<pid>/raw documents/` beside the home, with a note named `README.txt`, and asks on
+the card for the files that matter. `fi_manual.py` reads that folder every time the tender is
+fetched — a carded tender is watched, so that is every night:
+
+- **Only for a tender still `external`** after Hilma and the portal step. Hilma's documents or a
+  portal archive always win over the folder.
+- **Every file in the folder and its subfolders is a document**, except `README.txt` at its top,
+  which is the radar's note. Each is written under `originals/` and recorded like an archive
+  member: `id` `manual:<path in the folder>`, `member` the same path, `download` the file's own
+  address in the library.
+- **A folder that holds files makes the tender `documents_available: manual`**, and its text,
+  evidence and change record are built from them exactly as for a portal's archive. Files added
+  later are a change like any document the buyer adds.
+- **A missing folder, an empty one, or one holding only the note is the ordinary answer**: the
+  tender stays `external` and `index.json` carries `manual: null`. A folder that holds files and
+  could not be read — Graph refused, a file would not download, more than 1 GB — keeps it
+  `external` with `manual: {status: failed, reason}`.
+- **The folder is read, never written**, with the delivery's Graph credential (`GRAPH_*`, now also
+  given to the fetch step). A run without `GRAPH_DRIVE_ID` skips the step.
+- **The log carries counts only**: `raw documents: N read, M failed`.
 
 ## Five ways this route lies quietly
 

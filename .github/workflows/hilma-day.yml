@@ -157,6 +157,13 @@ jobs:
           # hilma-fetch on 2026-11-10 before it was given to the night.
           CLOUDIA_USERNAME: ${{ secrets.CLOUDIA_USERNAME }}
           CLOUDIA_PASSWORD: ${{ secrets.CLOUDIA_PASSWORD }}
+          # The library, for the tenders a colleague gave documents to by hand: `fi_manual` reads
+          # each `raw documents` folder with the credential the delivery holds, and only reads.
+          GRAPH_TENANT_ID: ${{ secrets.GRAPH_TENANT_ID }}
+          GRAPH_CLIENT_ID: ${{ secrets.GRAPH_CLIENT_ID }}
+          GRAPH_CLIENT_SECRET: ${{ secrets.GRAPH_CLIENT_SECRET }}
+          GRAPH_DRIVE_ID: ${{ secrets.GRAPH_DRIVE_ID }}
+          GRAPH_DEST_ROOT: ${{ secrets.GRAPH_DEST_ROOT }}
         run: |
           # THIS LOG IS PUBLIC: the address is masked as written and as URL-encoded.
           if [ -n "$CLOUDIA_USERNAME" ]; then
