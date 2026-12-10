@@ -256,9 +256,18 @@ def fetch(row, out_root, with_text=True):
         portal = fi_cloudia.fetch_into(home, row)
         if portal and portal["status"] == "read":
             records, total, available = portal["records"], portal["bytes"], "portal"
+    # THE DOCUMENTS A COLLEAGUE PUT BESIDE THE TENDER, for one the portal step could not read.
+    # The radar asks for them on the card; `fi_manual` says how the folder is read.
+    manual = None
+    if available == "external" and not records:
+        import fi_manual
+        manual = fi_manual.fetch_into(home, row)
+        if manual and manual["status"] == "read":
+            records, total, available = manual["records"], manual["bytes"], "manual"
     # What a portal listed. For the archive that is what it held, so a portal-read tender does
     # not report eight documents out of none.
-    listed = len(attachments) + len(unready) + (len(records) if available == "portal" else 0)
+    listed = len(attachments) + len(unready) + (len(records) if available in ("portal", "manual")
+                                                 else 0)
     # An attachment the portal lists but is not yet serving is withheld for a different reason
     # from one whose download failed, and both belong on the card.
     withheld = withheld + [{"id": u["id"], "title": u["name"], "download": u["download"],
@@ -310,13 +319,17 @@ def fetch(row, out_root, with_text=True):
         "link_verified": verified,
         "documents_link": row.get("documents_url"),
         # THE FLAG THAT MAKES A CARD HONEST. `hilma` means the specification was read from
-        # Hilma; `portal` that it was read from the supplier portal under our account; `external`
-        # that it exists behind an account we did not get through; `none` that the buyer
-        # published no documents at all. Without it a reader cannot tell a judgement from a guess.
+        # Hilma; `portal` that it was read from the supplier portal under our account; `manual`
+        # that a colleague downloaded it and put it in the tender's `raw documents` folder;
+        # `external` that it exists behind an account we did not get through; `none` that the
+        # buyer published no documents at all. Without it a reader cannot tell a judgement from a guess.
         "documents_available": available,
         # What the portal step did, and why it did not read, when it did not.
         "portal": ({k: portal[k] for k in ("host", "status", "reason", "files", "bytes")}
                    if portal else None),
+        # What the `raw documents` step did, when the folder held anything at all.
+        "manual": ({k: manual[k] for k in ("status", "reason", "files", "bytes")}
+                   if manual else None),
         # Which portal, not merely "somewhere else". A person reading the card has to open
         # something, and 79.6% of the time it is one host they can hold an account for.
         "documents_host": row.get("documents_host"),

@@ -348,6 +348,9 @@ def main(argv=None):
         import fi_cloudia
         if fi_cloudia.summary():               # counts only: this log is public
             print("  %s" % fi_cloudia.summary())
+        import fi_manual
+        if fi_manual.summary():
+            print("  %s" % fi_manual.summary())
         # NAMED, NOT COUNTED. "5 of 41" is also what a heavily gated day looks like, so a short
         # day that only reported a number would be indistinguishable from a normal one.
         for row in day.get("lost", []):
