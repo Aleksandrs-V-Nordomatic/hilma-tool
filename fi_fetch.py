@@ -248,7 +248,8 @@ def fetch(row, out_root, with_text=True):
     # THE DOCUMENTS HILMA DOES NOT HOLD, FROM THE ONE PORTAL THAT HOLDS 80% OF THEM. Only reached
     # for a tender somebody already wants -- `fi_day` never fetches a gated notice -- and it
     # never fails a fetch: a tender the portal would not give stays `external`, judged on the
-    # notice as before, with the reason on its index.
+    # notice as before, with the reason on its index. This fetch cannot see an earlier night's
+    # read -- the runner's disk is new -- so `deliver_fi` keeps one the drive already holds.
     available = row.get("documents_available")
     portal = None
     if available == "external" and not records:
