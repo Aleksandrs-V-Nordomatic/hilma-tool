@@ -55,6 +55,16 @@ ZIP_TIMEOUT = 600
 MAX_UNPACKED = 1024 * 1024 * 1024
 
 HTML_HEADS = (b"<!DOCTYPE", b"<!doctype", b"<html", b"<HTML")
+
+# WHAT A SESSION THAT HAS ENDED IS ANSWERED WITH, measured anonymously on 2026-12-10: a 302 to
+# `/UX/TP/Login`, then the portal's own page, 7 577 bytes with this title. A tender the portal will
+# not serve to a signed-in supplier -- its deadline has passed, say -- is answered with a bare page
+# instead: 243 bytes, for a consultation from the night its deadline passed. Read as
+# "signed out", every such tender cost a fresh browser sign-in, and the night of 2026-12-05 lost 24
+# tenders to one of those sign-ins failing. So only a page that is the portal's own, or too long to
+# be a bare one, is a session that ended.
+PORTAL_TITLE = b"<title>Tarjouspalvelu</title>"
+BARE_PAGE = 1024
 ZIP_HEAD = b"PK\x03\x04"
 EMPTY_ZIP_HEAD = b"PK\x05\x06"
 
@@ -82,8 +92,9 @@ class SignInFailed(Exception):
 
 # ONE SIGN-IN PER RUN, AND ONE FAILED SIGN-IN PER RUN. A night fetches dozens of tenders; a
 # browser per tender would be slow, and a refused account retried dozens of times looks like an
-# attack on it.
-_SESSION = {"cookie": None, "agent": None, "failed": None}
+# attack on it. A sign-in AGAIN, after a session ended mid-run, fails apart from the first: the
+# earlier session stays in use for every tender it still opens, and no third sign-in is tried.
+_SESSION = {"cookie": None, "agent": None, "failed": None, "again_failed": None}
 COUNTS = {"read": 0, "failed": 0, "skipped": 0}
 
 
@@ -229,11 +240,19 @@ def sign_in(user, password):
 
 
 def session(fresh=False):
-    """The run's cookies, signing in on first use. Raises `SignInFailed`, at most once per run."""
+    """The run's cookies, signing in on first use. Raises `SignInFailed`.
+
+    A failed first sign-in is remembered for the run. A failed `fresh` one is remembered too,
+    and raised again without a browser to whoever asks for a fresh one, while the earlier
+    cookies go on serving every caller that does not.
+    """
     if _SESSION["failed"]:
         raise SignInFailed(_SESSION["failed"])
     if _SESSION["cookie"] and not fresh:
         return _SESSION["cookie"], _SESSION["agent"]
+    again = bool(fresh and _SESSION["cookie"])
+    if again and _SESSION["again_failed"]:
+        raise SignInFailed(_SESSION["again_failed"])
     account = _account()
     if account is None:
         raise SignInFailed("no supplier account is configured for this run")
@@ -247,9 +266,12 @@ def session(fresh=False):
             failure = SignInFailed("the browser could not sign in (%s)" % type(exc).__name__,
                                    transient=True)
         if not failure.transient or attempt == 2:
-            _SESSION["failed"] = str(failure) + (" (on the second attempt)" if attempt == 2
-                                                 else "")
-            raise SignInFailed(_SESSION["failed"])
+            said = str(failure) + (" (on the second attempt)" if attempt == 2 else "")
+            if again:
+                _SESSION["again_failed"] = "signing in again failed: " + said
+                raise SignInFailed(_SESSION["again_failed"])
+            _SESSION["failed"] = said
+            raise SignInFailed(said)
         time.sleep(RETRY_PAUSE)
     _SESSION.update(cookie=cookie, agent=agent)
     return cookie, agent
@@ -273,8 +295,9 @@ def download(tp, cookie, agent, get=None):
     """The archive's bytes, or why there are none. Returns `(data, reason, signed_out)`.
 
     THE STATUS CODE PROVES NOTHING HERE EITHER. A session that has ended is answered with the
-    portal's front page under a 200, so the bytes are checked for what they are: an archive
-    begins `PK`, and a page begins with HTML.
+    portal's own page under a 200, so the bytes are checked for what they are: an archive
+    begins `PK`, and a page begins with HTML. Only the portal's own page means signed out; a
+    bare one is the portal declining this tender, and signing in again would not change it.
     """
     get = get or net.get
     try:
@@ -286,7 +309,11 @@ def download(tp, cookie, agent, get=None):
         return None, "the portal served an empty body", False
     head = data.lstrip()[:16]
     if any(head.startswith(h) for h in HTML_HEADS):
-        return None, "the portal served a page rather than the archive (%d bytes)" % len(data), True
+        if PORTAL_TITLE in data or len(data) >= BARE_PAGE:
+            return None, ("the portal served its own page rather than the archive (%d bytes)"
+                          % len(data)), True
+        return None, ("the portal declined this tender's archive with a bare page (%d bytes)"
+                      % len(data)), False
     if data.startswith(EMPTY_ZIP_HEAD):
         return None, "the portal's archive holds no files", False
     if not data.startswith(ZIP_HEAD):

@@ -131,6 +131,37 @@ def members(home, pid, date, run_id, index=None):
     return out
 
 
+# A HOME THAT WAS READ STAYS READ WHEN A LATER NIGHT CANNOT READ IT AGAIN. A watched tender is
+# fetched every night, and a night the portal step fails -- a sign-in that broke, a tender whose
+# deadline has passed and whose archive the portal no longer serves -- used to rebuild the home
+# as `external` with no documents. The specification had not gone anywhere; our access to it
+# had, for one night. On 2026-12-05 nine homes that had been read were rewritten that way, and a
+# count of `external` cards then included tenders whose documents had been read.
+#
+# So when tonight's index says the portal or the folder step failed and the drive's index says
+# the documents were read, the drive keeps what it has -- documents, evidence, state -- and only
+# the index is rewritten, to carry tonight's attempt under `held_over`. The change record compares
+# the drive's state with itself, so the night reads `unchanged`: what our side could not do is
+# not news about the tender, and whatever the buyer did change is reported the night the read
+# succeeds, against the same state it would have been compared with tonight.
+READ_FROM = ("portal", "manual")
+NOT_READ = ("failed", "skipped")
+
+
+def attempt(index):
+    """What tonight's portal and folder steps said when they read nothing, or None."""
+    if index.get("documents_available") != "external":
+        return None
+    said = {step: {k: index[step].get(k) for k in ("status", "reason")}
+            for step in READ_FROM if (index.get(step) or {}).get("status") in NOT_READ}
+    return said or None
+
+
+def held_over(earlier, tried, date, run_id):
+    """The index already on the drive, with tonight's failed attempt recorded on it."""
+    return dict(earlier, held_over=dict(tried, date=date, run_id=run_id))
+
+
 def deliver(out_root, date, run_id, drive, base, tok):
     """One day's homes and one day's two files. Returns the counts worth printing."""
     day_dir = os.path.join(out_root, date)
@@ -145,6 +176,7 @@ def deliver(out_root, date, run_id, drive, base, tok):
     pids = [str(t["pid"]) for t in day.get("tenders", [])]
 
     records = {}
+    held = {}
     undelivered = []
     files = sent = carried = 0
     bytes_sent = 0
@@ -171,13 +203,29 @@ def deliver(out_root, date, run_id, drive, base, tok):
         # nobody has fetched before, which is the answer for every one of them on the first
         # night this runs and for none of them afterwards.
         was_seen = graph.json_at(drive, "%s/seen.json" % home_root, tok)
-        record = changes.diff(graph.json_at(drive, "%s/state.json" % home_root, tok),
-                              current, date=date, run_id=run_id, seen=was_seen)
+        previous = graph.json_at(drive, "%s/state.json" % home_root, tok)
+        index = delivered_index(home, pid, date, run_id)
+        tried = attempt(index)
+        earlier = (graph.json_at(drive, "%s/index.json" % home_root, tok)
+                   if tried and previous else None)
+        if earlier and earlier.get("documents_available") in READ_FROM:
+            held[pid] = earlier["documents_available"]
+            record = changes.diff(previous, previous, date=date, run_id=run_id, seen=was_seen)
+            record["documents_available"] = held[pid]
+            record["held_over"] = held_over(earlier, tried, date, run_id)["held_over"]
+        else:
+            record = changes.diff(previous, current, date=date, run_id=run_id, seen=was_seen)
         record["home"] = "tenders/%s" % pid
         records[pid] = record
         tally[record["status"]] = tally.get(record["status"], 0) + 1
 
-        index = delivered_index(home, pid, date, run_id)
+        if pid in held:
+            data = json.dumps(dict(earlier, held_over=record["held_over"]),
+                              ensure_ascii=False).encode("utf-8")
+            graph.upload(drive, "%s/index.json" % home_root, data, tok)
+            files += 1
+            bytes_sent += len(data)
+
         contents = members(home, pid, date, run_id, index=index)
 
         # ONLY WHAT IS NOT ALREADY THERE. A document's name is its digest, so the bytes at
@@ -234,6 +282,12 @@ def deliver(out_root, date, run_id, drive, base, tok):
         record = records.get(str(row["pid"]))
         if record is not None:
             row["status"] = record["status"]
+    # A held-over home is described by the drive, so the day says what the drive says.
+    for doc in (day, day_changes):
+        for row in doc.get("tenders", []):
+            if str(row.get("pid")) in held:
+                row["documents_available"] = held[str(row["pid"])]
+                row["held_over"] = records[str(row["pid"])]["held_over"]
     # A procurement that never reached the drive is not in the day the drive publishes.
     if undelivered:
         gone = set(undelivered)
@@ -262,7 +316,7 @@ def deliver(out_root, date, run_id, drive, base, tok):
         bytes_sent += len(data)
 
     return {"files": files, "bytes": bytes_sent, "tally": tally,
-            "sent": sent, "carried": carried, "tenders": len(records)}
+            "sent": sent, "carried": carried, "tenders": len(records), "held": len(held)}
 
 
 def main(argv=None):
@@ -359,6 +413,8 @@ def main(argv=None):
     print("  %d new, %d changed, %d unchanged · %d document(s) sent, %d carried over"
           % (result["tally"]["new"], result["tally"]["changed"],
              result["tally"]["unchanged"], result["sent"], result["carried"]))
+    if result["held"]:
+        print("  %d read before and not read tonight: the earlier read kept" % result["held"])
     return 0
 
 

@@ -115,6 +115,18 @@ GET https://tarjouspalvelu.fi/Zip/TarjousPyynnonLiitteet/{tpId}     # tpId = id=
 - **A broken browser or a slow page gets one more try**, 30 seconds later, and the reason then
   ends "(on the second attempt)". An answer about the account itself — refused, a second factor,
   a password that does not lead back — is never retried, so the account is tried once per run.
+- **Only the portal's own page means the session ended.** Signed out, the archive address
+  redirects to the portal's sign-in and ends on the portal's own page: 7 577 bytes titled
+  `<title>Tarjouspalvelu</title>`, measured on 2026-12-10. That answer, or any HTML page of 1 024
+  bytes or more, gets one fresh sign-in and one more request, and the reason reads "the portal
+  served its own page rather than the archive (N bytes)". A shorter HTML page without that title
+  is the portal declining this one tender to a signed-in supplier — a consultation whose deadline
+  had passed was answered with 243 bytes — so it is recorded as "the portal declined this
+  tender's archive with a bare page (N bytes)", and nobody signs in again for it.
+- **A fresh sign-in that fails does not end the night.** The first session goes on serving every
+  tender it still opens. The failure is remembered: the next tender that needs a fresh sign-in
+  gets the same reason, prefixed "signing in again failed: ", and no browser is started for it.
+  Only a failure of the run's first sign-in fails every tender after it.
 
 `python3 fi_cloudia.py --check` signs in and downloads nothing.
 
@@ -287,6 +299,26 @@ work/FI/
     changes.json       what moved, what the gate cut, and what closed
     shards/hilma-day-shard-1/index.json
 ```
+
+**A home that was read stays read when a later night cannot read it.** A watched tender is
+fetched every night. When `deliver_fi.py` finds tonight's `index.json` saying
+`documents_available: external` with `portal` or `manual` at status `failed` or `skipped`, and
+the drive's `index.json` for that home says `portal` or `manual` and the drive holds its
+`state.json`, the delivery keeps the earlier read:
+
+- nothing of the home is uploaded except `index.json`, `seen.json` and `runs/<date>.json` —
+  documents, evidence, manifests, the archive and `state.json` stay as the read left them;
+- the uploaded `index.json` is the drive's own, unchanged but for `held_over`:
+  `{portal|manual: {status, reason}, date, run_id}` for tonight's attempt — its
+  `documents_available`, `documents`, `date` and `run_id` still describe the read;
+- the change record compares the drive's state with itself, so it is `unchanged`; it carries the
+  drive's `documents_available` and the same `held_over` as the index. Whatever the buyer changed
+  is reported on the night the read succeeds;
+- in `day.json` and `changes.json` the tender's row carries the drive's `documents_available` and
+  the same `held_over` as the index; the log adds "N read before and not read tonight: the earlier read kept".
+
+A home never read, one whose documents moved off the portal (`portal: null`), and one the drive
+has no state for are delivered as before.
 
 `<pid>` is `procedureId` for an eForms tender, `old-<oldProcurementProjectId>` for a legacy row
 and `plan-<planId>` for a plan. The day folder is named for the **last** day of the window,
