@@ -112,9 +112,22 @@ GET https://tarjouspalvelu.fi/Zip/TarjousPyynnonLiitteet/{tpId}     # tpId = id=
   front page, the cookie banner, asking how the account signs in, single sign-on, the form,
   the way back, the cookies — and, when the browser broke, the first line of what it said with
   the user name and password replaced by `<account>`.
+- **The front page reloads itself, and the browser waits for it.** Once loaded, the page posts the
+  browser's time zone to `/Authentication/AsetaAikavyohykeSessioon` and, when that answers with
+  success, calls `location.reload()`. A sign-on address opened before that reload lands is
+  cancelled by it (`Page.goto: net::ERR_ABORTED at .../Default/LoginSSO`), or the browser is
+  pulled back to the front page after it. So, watching from before the front page is opened, the
+  browser waits — at most 20 seconds — until the call has answered and the reload it starts has
+  loaded. A call that fails starts no reload and ends the wait at once; a page that makes no call
+  ends it after the 20 seconds and never fails the sign-in.
+- **A navigation cut short by another navigation is opened again**, three times in all. Cut short
+  means the browser's message carries `ERR_ABORTED` or `interrupted by another navigation`; any
+  other error is raised at once. Nothing has been typed when it happens.
 - **A broken browser or a slow page gets one more try**, 30 seconds later, and the reason then
-  ends "(on the second attempt)". An answer about the account itself — refused, a second factor,
-  a password that does not lead back — is never retried, so the account is tried once per run.
+  ends "(on the second attempt)". So does single sign-on that did not reach the Cloudia form:
+  that is the portal's own navigation, not the account. An answer about the account itself —
+  refused, a second factor, a password that does not lead back — is never retried, so the
+  account is tried once per run.
 - **Only the portal's own page means the session ended.** Signed out, the archive address
   redirects to the portal's sign-in and ends on the portal's own page: 7 577 bytes titled
   `<title>Tarjouspalvelu</title>`, measured on 2026-12-10. That answer, or any HTML page of 1 024
@@ -127,6 +140,23 @@ GET https://tarjouspalvelu.fi/Zip/TarjousPyynnonLiitteet/{tpId}     # tpId = id=
   tender it still opens. The failure is remembered: the next tender that needs a fresh sign-in
   gets the same reason, prefixed "signing in again failed: ", and no browser is started for it.
   Only a failure of the run's first sign-in fails every tender after it.
+- **An answer that is neither an archive nor a page is asked again.** On 2026-12-10 sixteen
+  tenders got a 46-byte answer of that kind, mixed in with tenders that read under the same
+  session, and each of them read on the nights before and after. So the archive is asked again
+  after 30 seconds and, if the answer is the same kind, after 120 more. The pauses come out of
+  one budget of 900 seconds per run: a pause the budget cannot cover is not taken, and the
+  tender fails with the answer it has. Any other answer — an archive, a page, an empty body, a
+  transport failure — is never asked again this way.
+- **The reason says what such an answer was**: "the portal served something that is not an
+  archive (N bytes, <content type>): '<text>'". The text is the answer's own, whitespace folded
+  to single spaces, unprintable characters dropped, the account masked as `<account>`, cut at 160
+  characters. The content type is left out when the answer had none, and the text when the
+  answer is longer than 512 bytes. A status `net.get` does not retry (403, 404, ...) is recorded
+  as "the portal answered HTTP <code>".
+- **The log line breaks the failures down by kind**, numbers only: after
+  "tarjouspalvelu: N read, M failed, K skipped for want of an account" comes
+  "; failed: " and the non-zero ones of `sign-in`, `not an archive`, `declined`, `signed out` and
+  `other`, then, when an archive was asked again, "; asked again A time(s), B read on a later ask".
 
 `python3 fi_cloudia.py --check` signs in and downloads nothing.
 

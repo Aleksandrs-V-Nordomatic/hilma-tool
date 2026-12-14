@@ -36,6 +36,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import zipfile
 
@@ -77,6 +78,34 @@ SECOND_FACTOR = re.compile(r"vahvistuskoodi|tunnistautu|kaksivaihe|authenticator
 # 2026-11-11 lost all fourteen of its portal tenders to one browser error at sign-in.
 RETRY_PAUSE = 30
 
+# THE FRONT PAGE RELOADS ITSELF. Once loaded, it posts the browser's time zone to this address
+# and, when the answer comes, calls `location.reload()` (read in the page's source on 2026-12-14).
+# A sign-on address opened before that reload lands is cancelled by it, and Playwright says
+# `Page.goto: net::ERR_ABORTED at .../Default/LoginSSO` -- the reason every portal tender carried
+# on the night of 2026-12-11, and on 2026-12-05 after a sign-in again. Reproduced anonymously
+# on 2026-12-14 by landing that reload during the sign-on navigation. So the browser waits for the
+# answer and the reload it starts before it leaves the front page.
+TIME_ZONE_CALL = "/Authentication/AsetaAikavyohykeSessioon"
+SETTLE_SECONDS = 20
+
+# And a navigation that a navigation of the page's own cut short is opened again, at most this
+# many times in all. Nothing has been typed yet when that happens, so opening it again is safe.
+NAV_TRIES = 3
+CUT_SHORT = ("ERR_ABORTED", "interrupted by another navigation")
+
+# A NON-ARCHIVE ANSWER IS ASKED AGAIN, after these pauses. On the night of 2026-12-10 sixteen
+# tenders got a 46-byte answer that is neither an archive nor a page, mixed in with tenders that
+# read under the same session, and every one of them read on the nights before and after. So the
+# answer is about the moment, not the tender. The pauses come out of one budget per run, so a
+# night when the portal answers nothing else costs a quarter of an hour at most.
+ARCHIVE_PAUSES = (30, 120)
+ARCHIVE_PATIENCE = 900
+NOT_AN_ARCHIVE = "the portal served something that is not an archive"
+
+# How much of a short non-archive answer goes into the tender's private reason, so the next one
+# says what it was. Never into the public log.
+SAID_BYTES = 512
+
 
 class SignInFailed(Exception):
     """The account did not get us in. The message names the step and never the account.
@@ -96,6 +125,11 @@ class SignInFailed(Exception):
 # earlier session stays in use for every tender it still opens, and no third sign-in is tried.
 _SESSION = {"cookie": None, "agent": None, "failed": None, "again_failed": None}
 COUNTS = {"read": 0, "failed": 0, "skipped": 0}
+
+# Why the failed ones failed and how often an archive was asked again, by kind only: the public
+# log's breakdown of `failed`, so a bad night says which of its doors broke.
+KINDS = {"sign-in": 0, "not an archive": 0, "declined": 0, "signed out": 0, "other": 0}
+PATIENCE = {"left": ARCHIVE_PATIENCE, "asked again": 0, "read on a later ask": 0}
 
 
 def tp_id(url):
@@ -152,9 +186,12 @@ def sign_in(user, password):
             step = "opening the front page"
             ctx = browser.new_context(locale="fi-FI")
             page = ctx.new_page()
+            reload = _watch_reload(page)
             # `domcontentloaded`, never `networkidle`: the portal keeps a connection open and
             # an idle network never comes.
             page.goto(BASE + "/Default/Index", wait_until="domcontentloaded", timeout=60000)
+            step = "waiting for the front page to reload itself"
+            _settle(page, reload)
             step = "declining the cookie banner"
             for label in ("Deny", "Kiellä", "Hylkää"):       # cookie banner: decline the extras
                 button = page.locator("button:has-text('%s')" % label)
@@ -172,17 +209,18 @@ def sign_in(user, password):
 
             if method == "SSO":
                 step = "opening single sign-on"
-                page.goto(BASE + "/Default/LoginSSO?userName=" + urllib.parse.quote(user),
-                          wait_until="domcontentloaded", timeout=60000)
+                _open(page, BASE + "/Default/LoginSSO?userName=" + urllib.parse.quote(user))
                 try:
                     page.wait_for_url(lambda u: "login.cloudia.net" in u, timeout=30000,
                                       wait_until="domcontentloaded")
                 except PwTimeout:
                     pass
                 # Checked before anything is typed: a password goes into Cloudia's form or into
-                # nothing.
+                # nothing. Not about the account -- a navigation of the portal's own can pull the
+                # browser back -- so it is worth the second attempt.
                 if "login.cloudia.net" not in page.url:
-                    raise SignInFailed("single sign-on did not reach the Cloudia form")
+                    raise SignInFailed("single sign-on did not reach the Cloudia form",
+                                       transient=True)
                 step = "filling the Cloudia form"
                 page.wait_for_selector("#username", timeout=30000)
                 # A Tab after each field, because the Vaadin form only takes a value it has
@@ -237,6 +275,66 @@ def sign_in(user, password):
     if not cookies:
         raise SignInFailed("signed in, but the portal set no cookie")
     return "; ".join("%s=%s" % (c["name"], c["value"]) for c in cookies), agent
+
+
+def _watch_reload(page):
+    """Start watching for the front page's time-zone call and the reload it starts.
+
+    Watched from before the front page is opened, because on a fast night the call has answered
+    before `goto` returns. Returns the dict `_settle` reads.
+    """
+    seen = {"answered": False, "reloads": False, "reloaded": False}
+
+    def on_response(response):
+        if TIME_ZONE_CALL in response.url:
+            seen["answered"] = True
+            # The page reloads only on success; any other answer starts nothing to wait for.
+            seen["reloads"] = bool(response.ok)
+
+    def on_navigated(frame):
+        if seen["answered"] and frame == page.main_frame:
+            seen["reloaded"] = True
+
+    page.on("response", on_response)
+    page.on("framenavigated", on_navigated)
+    return seen
+
+
+def _settle(page, seen, seconds=None):
+    """Wait until the front page has made its time-zone call and finished the reload it starts.
+
+    Never raises for their absence: a page that makes no call, or whose call fails, has nothing
+    to wait for, and a page that takes longer than `seconds` is left to `_open`.
+    """
+    limit = time.monotonic() + (SETTLE_SECONDS if seconds is None else seconds)
+    while time.monotonic() < limit:
+        if seen["reloaded"] or (seen["answered"] and not seen["reloads"]):
+            break
+        page.wait_for_timeout(250)
+    if seen["reloaded"]:
+        page.wait_for_load_state("domcontentloaded", timeout=30000)
+
+
+def _cut_short(exc):
+    """Whether a navigation failed because another navigation replaced it."""
+    return any(sign in str(exc) for sign in CUT_SHORT)
+
+
+def _open(page, url):
+    """Open `url`, opening it again when a navigation of the page's own cut it short."""
+    for attempt in range(1, NAV_TRIES + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            return
+        except Exception as exc:              # Playwright's own error type stays out of here
+            if attempt == NAV_TRIES or not _cut_short(exc):
+                raise
+        # Let the navigation that won finish before asking again.
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=30000)
+        except Exception:                      # a slow page is the next attempt's to report
+            pass
+        page.wait_for_timeout(1000)
 
 
 def session(fresh=False):
@@ -301,10 +399,12 @@ def download(tp, cookie, agent, get=None):
     """
     get = get or net.get
     try:
-        data, _ = get(ZIP_URL % tp, headers={"Cookie": cookie, "User-Agent": agent},
-                      timeout=ZIP_TIMEOUT)
+        data, headers = get(ZIP_URL % tp, headers={"Cookie": cookie, "User-Agent": agent},
+                            timeout=ZIP_TIMEOUT)
     except net.Unreachable as exc:
         return None, "the archive could not be downloaded: %s" % str(exc)[:160], False
+    except urllib.error.HTTPError as exc:     # a status net.get does not retry: 403, 404, ...
+        return None, "the portal answered HTTP %d" % exc.code, False
     if not data:
         return None, "the portal served an empty body", False
     head = data.lstrip()[:16]
@@ -317,8 +417,27 @@ def download(tp, cookie, agent, get=None):
     if data.startswith(EMPTY_ZIP_HEAD):
         return None, "the portal's archive holds no files", False
     if not data.startswith(ZIP_HEAD):
-        return None, "the portal served something that is not an archive (%d bytes)" % len(data), False
+        return None, NOT_AN_ARCHIVE + _what_it_said(data, headers), False
     return data, None, False
+
+
+def _what_it_said(data, headers):
+    """` (N bytes, <content type>): '<text>'` for a short non-archive answer; ` (N bytes)` for a
+    long one. It goes into the tender's private reason, never the log.
+
+    The answer is the portal's, not ours, but it is masked like a browser's message anyway: the
+    account must not reach even the private index through it.
+    """
+    kind = next((v for k, v in (headers or {}).items() if k.lower() == "content-type"), None)
+    size = " (%d bytes%s)" % (len(data), ", " + kind if kind else "")
+    if len(data) > SAID_BYTES:
+        return size
+    text = " ".join(data.decode("utf-8", "replace").split())
+    text = "".join(ch for ch in text if ch.isprintable())
+    account = _account()
+    if account:
+        text = _said(Exception(text), *account) if text else text
+    return "%s: %r" % (size, text[:160])
 
 
 def _member_name(info):
@@ -416,10 +535,10 @@ def fetch_into(home, row, get=None):
     tp = _tender(row)
     try:
         cookie, agent = session()
-        data, reason, signed_out = download(tp, cookie, agent, get=get)
+        data, reason, signed_out = _download_patiently(tp, cookie, agent, get)
         if signed_out:                         # the session ended mid-run: one fresh sign-in
             cookie, agent = session(fresh=True)
-            data, reason, _ = download(tp, cookie, agent, get=get)
+            data, reason, _ = _download_patiently(tp, cookie, agent, get)
         if data is not None:
             records, total, reason = unpack(home, data, ZIP_URL % tp)
             if reason is None and not records:
@@ -433,15 +552,59 @@ def fetch_into(home, row, get=None):
     except Exception as exc:                   # a tender must not lose the night
         reason = "the portal step failed: %s" % type(exc).__name__
     COUNTS["failed"] += 1
+    KINDS[_kind(reason)] += 1
     return dict(out, reason=reason)
 
 
+def _download_patiently(tp, cookie, agent, get):
+    """`download`, asking again after each of `ARCHIVE_PAUSES` while the answer is a non-archive
+    one and the run's `ARCHIVE_PATIENCE` lasts. Any other answer is returned as it came."""
+    data, reason, signed_out = download(tp, cookie, agent, get=get)
+    for pause in ARCHIVE_PAUSES:
+        if data is not None or not (reason or "").startswith(NOT_AN_ARCHIVE):
+            break
+        if PATIENCE["left"] < pause:
+            break
+        PATIENCE["left"] -= pause
+        PATIENCE["asked again"] += 1
+        time.sleep(pause)
+        data, reason, signed_out = download(tp, cookie, agent, get=get)
+        if data is not None:
+            PATIENCE["read on a later ask"] += 1
+    return data, reason, signed_out
+
+
+def _kind(reason):
+    """Which of `KINDS` a failed tender's reason belongs to."""
+    reason = reason or ""
+    if reason.startswith("sign-in failed"):
+        return "sign-in"
+    if reason.startswith(NOT_AN_ARCHIVE):
+        return "not an archive"
+    if "declined this tender's archive" in reason:
+        return "declined"
+    if "served its own page" in reason:
+        return "signed out"
+    return "other"
+
+
 def summary():
-    """One line for the public log: counts only, or None when no tender was on the portal."""
+    """One line for the public log: counts only, or None when no tender was on the portal.
+
+    After the totals, the failed ones by kind and how often an archive was asked again, each
+    only when it is not zero. Kinds and numbers only: no tender, title or account.
+    """
     if not any(COUNTS.values()):
         return None
-    return ("tarjouspalvelu: %(read)d read, %(failed)d failed, %(skipped)d skipped "
+    line = ("tarjouspalvelu: %(read)d read, %(failed)d failed, %(skipped)d skipped "
             "for want of an account" % COUNTS)
+    kinds = ", ".join("%d %s" % (n, kind) for kind, n in KINDS.items() if n)
+    if kinds:
+        line += "; failed: " + kinds
+    if PATIENCE["asked again"]:
+        line += "; asked again %d time(s), %d read on a later ask" % (
+            PATIENCE["asked again"], PATIENCE["read on a later ask"])
+    return line
 
 
 def main(argv=None):
