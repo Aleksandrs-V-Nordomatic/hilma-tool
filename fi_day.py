@@ -52,6 +52,7 @@ import fi_page
 import fi_recon
 import fi_targets
 import fi_watch
+import quiet_days
 
 try:
     import changes as changes_mod
@@ -116,7 +117,10 @@ def run(date, out_root, limit=None, run_id=None, policy=None, watch=None, date_t
     # is when the batch that forwards to TED runs. Every way discovery can break returns an empty
     # list rather than an error, and left unsaid that becomes a green run, a complete day, an
     # empty morning, and nothing to tell it from a public holiday.
-    discovery_failed = bool(fi_targets.publishing_days(date_from, date_to)) and not targets
+    # A holiday is told from it by asking the same search about an ordinary day.
+    publishing = fi_targets.publishing_days(date_from, date_to)
+    public_holiday = not targets and quiet_days.rested(publishing, lambda d: fi_targets.rows(d, d)[1])
+    discovery_failed = bool(publishing) and not targets and not public_holiday
 
     # EVERY NOTICE WHOSE FULL RECORD HILMA ACTUALLY HOLDS, FETCHED WHATEVER THE GATE SAYS.
     #
@@ -373,7 +377,8 @@ def run(date, out_root, limit=None, run_id=None, policy=None, watch=None, date_t
     common = {"date": folder, "window": {"from": date_from, "to": date_to},
               "country": "FI", "run_id": run_id,
               "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-              "complete": complete, "discovery_failed": discovery_failed}
+              "complete": complete, "discovery_failed": discovery_failed,
+              "public_holiday": public_holiday}
 
     changes = dict(common, **{
         "schema": "day-changes/1",
